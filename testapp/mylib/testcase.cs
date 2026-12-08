@@ -436,6 +436,8 @@ namespace testapp
        Ecloab_flamel_pj flamel_pj = null;
         hero_input_board hero_Input_Board = null;
         hero_final_assembly hero_final_fg = null;
+        th9130_hipot_pj  th9130 = null;
+
         public chroma19701 Chroma19701t
         {
 
@@ -870,8 +872,28 @@ namespace testapp
             #endregion
 
 
-          
-        if (setup_ini_data["setport"]["hero_uboot_serial_port"] != null)
+
+           
+
+
+              if (setup_ini_data["setport"]["tonghu_th9130_port"] != null)
+            {
+                try
+                {
+                   
+                    th9130 = new th9130_hipot_pj(this);
+                }
+                catch (Exception e)
+                {
+
+                    System.Windows.Forms.MessageBox.Show("tonghu_th9130_port  error " + "\n" + e.Message);
+                }
+
+
+            }
+
+
+            if (setup_ini_data["setport"]["hero_uboot_serial_port"] != null)
             {
                 try
                 {

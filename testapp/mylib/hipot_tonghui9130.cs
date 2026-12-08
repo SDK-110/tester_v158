@@ -2,16 +2,21 @@ using System;
 using System.Collections.Generic;
 using System.IO.Ports;
 using System.Text;
-using System.Threading.Tasks;
+using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace testapp
 {
     /// <summary>
-    /// 同惠 TH9130 多功能安规综合分析仪驱动
-    /// 支持 SCPI 命令集，通过 RS232/USB 控制
-    /// 包含：OSC开短路检测、IR绝缘电阻、AC/DC耐压、GB接地电阻等测试
+    /// 同惠 TH9130/TH9131 多功能安规综合分析仪驱动
+    /// 串口 9600-8-N-1，命令以回车换行 CRLF(\r\n) 结束。
+    /// 实机 Ver1.69 验证要点：
+    ///   - 步骤增删必须写成 FUNC:SOUR:STEP &lt;n&gt;:INS / :DEL（空格），
+    ///     手册里的 STEP_&lt;n&gt; 下划线写法无效。
+    ///   - 设置类命令无文本响应，必须通过查询回读来校验。
+    ///   - 仪器至少保留 1 个步骤，无法删除到 0。
     /// </summary>
-  public  class hipot_tonghui9130 : SerialPort
+    public class hipot_tonghui9130 : SerialPort
     {
         public hipot_tonghui9130(string port, int baudrate = 9600) : base(port)
         {
@@ -21,43 +26,222 @@ namespace testapp
             base.DataBits = 8;
             base.Handshake = Handshake.None;
             base.RtsEnable = true;
-            base.NewLine = "\n";
+            base.NewLine = "\r\n";              // 回车换行
             base.WriteTimeout = 3000;
-            base.ReadTimeout = 120000;  // 耐压测试可能长达999秒，设大一点
+            base.ReadTimeout = 120000;          // 耐压测试可能较长
             base.Open();
         }
 
-        /// <summary>
-        /// 发送命令并读取一行响应
-        /// </summary>
+        // 仪器 SCPI 解析需要时间，命令间隔过短会导致响应错位
+        private const int CmdGapMs = 250;
+
+        // FUNC:START 需要总线触发模式(2)，测试结束后恢复原模式
+        private string _savedTrigMode = "";
+
         private string Query(string cmd)
         {
             this.DiscardInBuffer();
             this.WriteLine(cmd);
-            return this.ReadLine().Trim();
+            System.Threading.Thread.Sleep(CmdGapMs);   // 等仪器把响应放进缓冲区
+            try
+            {
+                return this.ReadLine().Trim();
+            }
+            catch (TimeoutException)
+            {
+                return "";
+            }
         }
 
         /// <summary>
-        /// 发送命令（无返回值）
+        /// 带独立超时的查询，用于回读校验，避免无效指令让 120s 超时拖死流程
         /// </summary>
+        private string Query(string cmd, int timeoutMs)
+        {
+            int old = this.ReadTimeout;
+            try
+            {
+                this.ReadTimeout = timeoutMs;
+                return Query(cmd);
+            }
+            catch (TimeoutException)
+            {
+                return "";
+            }
+            finally
+            {
+                this.ReadTimeout = old;
+            }
+        }
+
         private void SendCmd(string cmd)
         {
             this.DiscardInBuffer();
             this.WriteLine(cmd);
+            System.Threading.Thread.Sleep(CmdGapMs);   // 等仪器处理完，避免队列积压
+            this.DiscardInBuffer();                    // 清掉设置命令可能产生的回显
+        }
+
+        private static string SafeStaName(string fileName)
+        {
+            string safeName = (fileName ?? "").Trim();
+            if (safeName.Length == 0)
+                safeName = "TH9130_PROJ";
+            if (!safeName.EndsWith(".sta", StringComparison.OrdinalIgnoreCase))
+                safeName += ".sta";
+            return safeName;
         }
 
         /// <summary>
-        /// 查询当前测试步骤数量
+        /// 0=失败后继续，1=失败后重测，2=失败立即停止。
+        /// 启动时设置一次，测试前再确认一次，避免被 .sta 加载覆盖。
         /// </summary>
+        private bool SetAfterFailStop()
+        {
+            try
+            {
+                SendCmd("SYST:MEA:AFTERFAIL 2");
+                string value = Query("SYST:MEA:AFTERFAIL?", 1000);
+                bool ok = value.Trim() == "2";
+                mylib.utility_func.callbackdebuginfo(
+                    $"[th9130] afterfail={value} (2=stop on fail) set={ok}");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                mylib.utility_func.callbackdebuginfo($"[th9130] set AFTERFAIL error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 测试前只回读 AFTERFAIL，不重复设置。
+        /// </summary>
+        private bool VerifyAfterFailStop()
+        {
+            try
+            {
+                string value = Query("SYST:MEA:AFTERFAIL?", 1000);
+                bool ok = value.Trim() == "2";
+                mylib.utility_func.callbackdebuginfo(
+                    $"[th9130] afterfail={value} (2=stop on fail) verify={ok}");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                mylib.utility_func.callbackdebuginfo($"[th9130] verify AFTERFAIL error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 0=手动，1=外部，2=总线。FUNC:START 必须在总线模式下才有效。
+        /// 只在启动时设置一次，测试前只回读校验。
+        /// </summary>
+        private bool SetBusTrigger()
+        {
+            try
+            {
+                SendCmd("SYST:MEA:TRGMODE 2");
+                string value = Query("SYST:MEA:TRGMODE?", 1000);
+                bool ok = value.Trim() == "2";
+                mylib.utility_func.callbackdebuginfo(
+                    $"[th9130] trigmode={value} (2=bus) set={ok}");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                mylib.utility_func.callbackdebuginfo($"[th9130] set TRGMODE error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 触发信号只在 TEST 显示页面有效。加载 .sta 后页面可能是 SETUP，
+        /// 必须重试到回读为 TEST 为止。
+        /// </summary>
+        private bool EnsureTestPage()
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    SendCmd("DISP:PAGE TEST");
+                    string page = Query("DISP:PAGE?", 1000);
+                    mylib.utility_func.callbackdebuginfo($"[th9130] display page={page} (try {i + 1})");
+                    if (page.Trim().Equals("TEST", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch (Exception ex)
+                {
+                    mylib.utility_func.callbackdebuginfo($"[th9130] set TEST page error: {ex.Message}");
+                }
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 尝试加载仪器内部已保存的 .sta 配置。
+        /// 返回 true 表示文档存在且加载成功；ERROR/超时/步骤数不符均返回 false，
+        /// 调用方再走逐条配置 + MMEM:SAVE 流程。
+        /// </summary>
+        public bool LoadSavedConfig(string fileName, int expectedSteps = 0)
+        {
+            try
+            {
+                string safeName = SafeStaName(fileName);
+                string ret = Query($"MMEM:LOAD {safeName}", 3000) ?? "";
+
+                // 手册写 ERROR，但实机 Ver1.69 找不到文件会返回 "This file does not exist!"
+                // 只认明确的 OK，避免把错误响应当成加载成功。
+                bool ok = ret.IndexOf("OK", StringComparison.OrdinalIgnoreCase) >= 0
+                       && ret.IndexOf("ERROR", StringComparison.OrdinalIgnoreCase) < 0
+                       && ret.IndexOf("does not exist", StringComparison.OrdinalIgnoreCase) < 0;
+                if (!ok)
+                {
+                    mylib.utility_func.callbackdebuginfo($"[th9130] load {safeName}: {ret}");
+                    return false;
+                }
+
+                // LOAD 成功后重新打开自动回传，否则 FUNC:START 后不会逐步骤返回结果
+                SendCmd("FETCh:AUTO ON");
+                Thread.Sleep(50);
+
+                // 初始状态就设为失败即停、总线触发，避免 .sta 里保存的是旧设置
+                SetAfterFailStop();
+                SetBusTrigger();
+
+                if (expectedSteps > 0)
+                {
+                    int count = GetStepCount();
+                    if (count != expectedSteps)
+                    {
+                        mylib.utility_func.callbackdebuginfo(
+                            $"[th9130] {safeName} loaded but step count {count} != {expectedSteps}");
+                        return false;
+                    }
+                }
+
+                mylib.utility_func.callbackdebuginfo($"[th9130] load {safeName}: OK");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                mylib.utility_func.callbackdebuginfo($"[th9130] load saved config error: {ex.Message}");
+                return false;
+            }
+        }
+
         public int GetStepCount()
         {
             try
             {
-                string r = Query("FUNC:SOUR:STEP ?");
+                string r = Query("FUNC:SOUR:STEP?", 1000);
                 int count;
-                if (int.TryParse(r, out count))
+                if (int.TryParse(r.Trim(), out count))
                     return count;
-                return 0;
+                return -1;
             }
             catch
             {
@@ -66,41 +250,39 @@ namespace testapp
         }
 
         /// <summary>
-        /// 删除指定步骤
+        /// 删除指定步骤：实机有效写法是 STEP &lt;n&gt;:DEL（空格，不是下划线）
         /// </summary>
         public void DeleteStep(int stepNum)
         {
-            SendCmd($"FUNC:SOUR:STEP_{stepNum}:DEL");
+            SendCmd($"FUNC:SOUR:STEP {stepNum}:DEL");
+            Thread.Sleep(80);
         }
 
         /// <summary>
-        /// 在指定位置插入新步骤（空步骤，之后需设置模式和参数）
+        /// 在末尾插入新步骤：实机有效写法是 STEP &lt;n&gt;:INS（空格）
         /// </summary>
         public void InsertStep(int stepNum)
         {
-            SendCmd($"FUNC:SOUR:STEP_{stepNum}:INS");
+            SendCmd($"FUNC:SOUR:STEP {stepNum}:INS");
+            Thread.Sleep(80);
         }
 
         /// <summary>
-        /// 清空所有步骤
+        /// 清空步骤：仪器至少保留 1 步，只能删到剩 1 步
         /// </summary>
-        /// <returns>成功返回true</returns>
         public bool ClearAllSteps()
         {
             try
             {
                 int count = GetStepCount();
-                if (count <= 0) return true;
-
-                // 从后往前删除，避免序号变化
-                for (int i = count; i >= 1; i--)
+                if (count < 0) return false;
+                for (int i = count; i > 1; i--)
                 {
                     DeleteStep(i);
-                    System.Threading.Thread.Sleep(50);
+                    int remain = GetStepCount();
+                    if (remain >= i) return false;   // 删除未生效
                 }
-
-                int remain = GetStepCount();
-                return remain == 0;
+                return GetStepCount() == 1;
             }
             catch
             {
@@ -109,87 +291,118 @@ namespace testapp
         }
 
         /// <summary>
-        /// 从配置字典加载所有步骤
-        /// 流程：先清空所有步骤 → 按顺序插入并配置每一步
+        /// 把步骤数对齐到 target（已验证流程）：
+        /// 不足则从末尾 STEP (n+1):INS 追加，多余则从末尾 STEP n:DEL 删除。
         /// </summary>
-        /// <param name="stepConfigs">键为 step1, step2...，值为分号分隔的参数串</param>
-        /// <param name="saveFileName">配置加载完后保存到仪器内部的文件名（不含.sta后缀），为空则不保存</param>
-        /// <returns>成功返回true</returns>
-        public bool LoadConfigFromDictionary(Dictionary<string, string> stepConfigs, string saveFileName = "")
+        private bool EnsureStepCount(int target)
+        {
+            if (target < 1) return false;
+
+            int current = GetStepCount();
+            if (current < 0) return false;
+
+            while (current < target)
+            {
+                InsertStep(current + 1);
+                int next = GetStepCount();
+                if (next <= current)
+                {
+                    mylib.utility_func.callbackdebuginfo($"[th9130] insert step {current + 1} failed");
+                    return false;
+                }
+                current = next;
+            }
+
+            while (current > target)
+            {
+                DeleteStep(current);
+                int next = GetStepCount();
+                if (next >= current)
+                {
+                    mylib.utility_func.callbackdebuginfo($"[th9130] delete step {current} failed");
+                    return false;
+                }
+                current = next;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 从配置字典加载所有步骤（按 step1~stepN 顺序）。
+        /// 命令形如 FUNC:SOUR:STEP &lt;n&gt;:&lt;参数&gt;，例如
+        ///   FUNC:SOUR:STEP 1:PRJ OSC
+        ///   FUNC:SOUR:STEP 1:OSC:OPEN 50
+        /// </summary>
+        public bool LoadConfigFromDictionary(Dictionary<string, string> stepConfigs, string saveFileName = "", bool verify = false)
         {
             try
             {
                 if (stepConfigs == null || stepConfigs.Count == 0)
                     return false;
 
-                // 1. 清空所有步骤
-                if (!ClearAllSteps())
-                {
-                    mylib.utility_func.callbackdebuginfo("[th9130] ClearAllSteps failed");
-                    return false;
-                }
-
-                mylib.utility_func.callbackdebuginfo($"[th9130] All steps cleared, loading {stepConfigs.Count} steps...");
-
-                // 2. 按步骤号排序
                 var sortedSteps = new SortedDictionary<int, string>();
                 foreach (var kv in stepConfigs)
                 {
                     string key = kv.Key.ToLower().Trim();
-                    if (key.StartsWith("step"))
-                    {
-                        int stepNum;
-                        if (int.TryParse(key.Substring(4), out stepNum))
-                        {
-                            sortedSteps[stepNum] = kv.Value;
-                        }
-                    }
+                    if (!key.StartsWith("step")) continue;
+                    int stepNum;
+                    if (int.TryParse(key.Substring(4), out stepNum))
+                        sortedSteps[stepNum] = kv.Value;
                 }
 
-                // 3. 依次插入并配置每一步
+                if (sortedSteps.Count == 0) return false;
+
+                // 1. 对齐步骤数（不要试图删到 0，仪器不允许）
+                if (!EnsureStepCount(sortedSteps.Count))
+                {
+                    mylib.utility_func.callbackdebuginfo("[th9130] EnsureStepCount failed");
+                    return false;
+                }
+
+                // 2. 打开测量结果自动回传，测试启动后逐步骤返回
+                SendCmd("FETCh:AUTO ON");
+                Thread.Sleep(50);
+
+                // 初始状态设为失败即停、总线触发
+                SetAfterFailStop();
+                SetBusTrigger();
+
+                // 3. 逐步设置 PRJ 与各参数
                 foreach (var kv in sortedSteps)
                 {
                     int stepNum = kv.Key;
-                    string paramStr = kv.Value;
-
-                    // 插入新步骤
-                    InsertStep(stepNum);
-                    System.Threading.Thread.Sleep(50);
-
-                    // 解析分号分隔的参数，逐条发送
-                    string[] paramPairs = paramStr.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    string[] paramPairs = kv.Value.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
                     foreach (string param in paramPairs)
                     {
                         string p = param.Trim();
                         if (string.IsNullOrEmpty(p)) continue;
-
-                        // 构造完整命令: FUNC:SOUR:STEP N:XXX YYY
-                        string fullCmd = $"FUNC:SOUR:STEP {stepNum}:{p}";
-                        SendCmd(fullCmd);
-                        System.Threading.Thread.Sleep(20);
+                        SendCmd($"FUNC:SOUR:STEP {stepNum}:{p}");
                     }
-
-                    mylib.utility_func.callbackdebuginfo($"[th9130] Step {stepNum} configured: {paramStr}");
+                    mylib.utility_func.callbackdebuginfo($"[th9130] step {stepNum} set: {kv.Value}");
                 }
 
-                // 4. 保存配置到仪器内部（可选）
+                // 4. 回读校验：默认关闭（30+ 次查询约 7.5s，拖慢启动）；
+                //    仅在显式要求时执行，只记录差异不影响配置结果
+                if (verify)
+                    VerifyConfig(sortedSteps);
+
+                // 5. 可选保存到仪器内部
                 if (!string.IsNullOrEmpty(saveFileName))
                 {
                     try
                     {
-                        string safeName = saveFileName.Trim();
-                        if (!safeName.EndsWith(".sta", StringComparison.OrdinalIgnoreCase))
-                            safeName += ".sta";
-                        SendCmd($"MMEM:SAVE {safeName}");
-                        mylib.utility_func.callbackdebuginfo($"[th9130] Config saved to {safeName}");
+                        string safeName = SafeStaName(saveFileName);
+                        string ret = Query($"MMEM:SAVE {safeName}", 2000);
+                        mylib.utility_func.callbackdebuginfo($"[th9130] save {safeName}: {ret}");
                     }
                     catch (Exception ex)
                     {
-                        mylib.utility_func.callbackdebuginfo($"[th9130] Save config warning: {ex.Message}");
+                        mylib.utility_func.callbackdebuginfo($"[th9130] save warning: {ex.Message}");
                     }
                 }
 
-                mylib.utility_func.callbackdebuginfo($"[th9130] Config load complete, total {sortedSteps.Count} steps");
+                mylib.utility_func.callbackdebuginfo($"[th9130] config done, {sortedSteps.Count} steps");
                 return true;
             }
             catch (Exception ex)
@@ -200,14 +413,104 @@ namespace testapp
         }
 
         /// <summary>
-        /// 启动全部步骤测试
+        /// 逐项回读校验，差异写到调试日志。
+        /// 注意：参数设为 0（关闭）时仪器可能返回 "closed"。
+        /// </summary>
+        private void VerifyConfig(SortedDictionary<int, string> sortedSteps)
+        {
+            foreach (var kv in sortedSteps)
+            {
+                int n = kv.Key;
+                string[] pairs = kv.Value.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+
+                string expectedPrj = "";
+                foreach (string raw in pairs)
+                {
+                    string p = raw.Trim();
+                    if (p.StartsWith("PRJ ", StringComparison.OrdinalIgnoreCase))
+                        expectedPrj = p.Substring(4).Trim();
+                }
+                if (!string.IsNullOrEmpty(expectedPrj))
+                {
+                    string got = Query($"FUNC:SOUR:STEP {n}:PRJ?", 1000);
+                    if (!got.Contains(expectedPrj))
+                        mylib.utility_func.callbackdebuginfo($"[th9130] verify step{n} PRJ expect {expectedPrj}, got {got}");
+                }
+
+                foreach (string raw in pairs)
+                {
+                    string p = raw.Trim();
+                    if (p.StartsWith("PRJ ", StringComparison.OrdinalIgnoreCase)) continue;
+                    int sp = p.IndexOf(' ');
+                    if (sp <= 0) continue;
+                    string key = p.Substring(0, sp).Trim();
+                    string expected = p.Substring(sp + 1).Trim();
+                    string got = Query($"FUNC:SOUR:STEP {n}:{key}?", 1000);
+                    if (!SameValue(got, expected))
+                        mylib.utility_func.callbackdebuginfo($"[th9130] verify step{n} {key} expect {expected}, got {got}");
+                }
+            }
+        }
+
+        private static bool SameValue(string got, string expected)
+        {
+            string g = got.Trim();
+            if (string.Equals(g, "closed", StringComparison.OrdinalIgnoreCase))
+            {
+                double e;
+                return double.TryParse(expected, out e) && Math.Abs(e) < 1e-9;
+            }
+            double gv, ev;
+            if (double.TryParse(g, out gv) && double.TryParse(expected, out ev))
+                return Math.Abs(gv - ev) < 1e-3;
+            return string.Equals(g, expected, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 启动全部步骤测试。结果由 FETCh:AUTO ON 自动逐步骤回传。
         /// </summary>
         public int StartTest()
         {
             try
             {
+                // 触发模式在启动时已设一次；这里只回读校验，避免每次测试重复设置
+                string nowMode = Query("SYST:MEA:TRGMODE?", 1000);
+                _savedTrigMode = nowMode;
+                mylib.utility_func.callbackdebuginfo($"[th9130] trigmode={nowMode} (verify only)");
+                if (nowMode.Trim() != "2")
+                {
+                    mylib.utility_func.callbackdebuginfo("[th9130] trigmode is not BUS - abort");
+                    return -1;
+                }
+
+                // 失败后动作在启动时已设一次；这里只回读校验
+                if (!VerifyAfterFailStop())
+                {
+                    mylib.utility_func.callbackdebuginfo("[th9130] afterfail is not 2 - abort");
+                    return -1;
+                }
+
+                // 必须放在所有系统设置之后：.sta 加载后页面可能是 SETUP，且切页偶发不生效，需重试校验
+                if (!EnsureTestPage())
+                {
+                    mylib.utility_func.callbackdebuginfo("[th9130] cannot switch to TEST page");
+                    return -1;
+                }
+
+                // AFTERFAIL=2 时，上一次 FAIL 会锁存，必须先 *STOP 复位，否则 START 被忽略
+                this.DiscardInBuffer();
+                this.WriteLine("*STOP");
+                Thread.Sleep(300);
+                mylib.utility_func.callbackdebuginfo("[th9130] *STOP sent before START");
+
+                // 实机 Ver1.69：从非测试态恢复后，第一次 START 只进入测试准备态，
+                // 第二次 START 才真正触发；测试进行中仪器会忽略重复触发，所以连发是安全的。
                 this.DiscardInBuffer();
                 this.WriteLine("FUNC:START");
+                Thread.Sleep(300);
+                this.DiscardInBuffer();
+                this.WriteLine("FUNC:START");
+                mylib.utility_func.callbackdebuginfo("[th9130] FUNC:START sent x2");
                 return 1;
             }
             catch
@@ -233,9 +536,6 @@ namespace testapp
             }
         }
 
-        /// <summary>
-        /// 停止测试
-        /// </summary>
         public int StopTest()
         {
             try
@@ -251,17 +551,119 @@ namespace testapp
         }
 
         /// <summary>
-        /// 获取测试结果（启动测试后调用，会阻塞直到测试完成）
-        /// 返回格式：原始 FETCh? 结果字符串
-        /// 如: "STEP 1:OSC,1.000e-8,PASS;STEP 2:IR,0.500,1.000e+7,PASS;..."
+        /// 读取测试结果：逐行接收，直到收满 expectedSteps 步或读超时。
+        /// 返回格式："STEP 1:OSC,...; STEP 2:IR,...; ..."
         /// </summary>
-        public string GetResult()
+        public string GetResult(int expectedSteps = 0)
         {
+            int oldTimeout = this.ReadTimeout;
+            int waitTimeout = Math.Min(oldTimeout, 45000);
+            DateTime started = DateTime.Now;
+
+            mylib.utility_func.callbackdebuginfo(
+                $"[th9130] GetResult begin: expected={expectedSteps}, timeout={waitTimeout}ms");
+
             try
             {
-                this.DiscardInBuffer();
-                this.WriteLine("FETCh?");
-                string result = this.ReadLine();
+                var sb = new StringBuilder();
+                var finalByStep = new Dictionary<int, string>();
+                DateTime deadline = started.AddMilliseconds(waitTimeout);
+                DateTime lastFetch = started;
+                int rawLogged = 0;
+                bool failed = false;
+
+                while (DateTime.Now < deadline)
+                {
+                    // 始终短超时：实时数据停止后 2 秒就补发 FETCh? 取终态，避免空等 45 秒
+                    this.ReadTimeout = 1000;
+
+                    string line;
+                    try
+                    {
+                        line = this.ReadLine();
+                    }
+                    catch (TimeoutException)
+                    {
+                        // AFTERFAIL=2 时失败即停，测试可能 1 秒内就结束。
+                        // START 后 2 秒就开始取，之后每秒一次；测试中取到 Testing/No test 会忽略，
+                        // 不会中断测试，拿到 PASS/FAIL 立即返回。
+                        if ((DateTime.Now - started).TotalSeconds >= 2
+                            && (DateTime.Now - lastFetch).TotalMilliseconds >= 1000)
+                        {
+                            try
+                            {
+                                this.WriteLine("FETCh?");
+                                lastFetch = DateTime.Now;
+                                mylib.utility_func.callbackdebuginfo("[th9130] sent FETCh? for final results");
+                            }
+                            catch (Exception ex)
+                            {
+                                mylib.utility_func.callbackdebuginfo($"[th9130] FETCh? send error: {ex.Message}");
+                            }
+                        }
+                        continue;
+                    }
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    if (rawLogged++ < 10)
+                        mylib.utility_func.callbackdebuginfo($"[th9130] raw: {line}");
+
+                    // 实机在触发模式不对时会回这个提示，直接失败，不要继续等 45 秒
+                    if (line.IndexOf("Change trigmode", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        mylib.utility_func.callbackdebuginfo("[th9130] Change trigmode! - FUNC:START rejected");
+                        return "trigmode_error";
+                    }
+
+                    // FETCh? 可能一行返回多步，按 ';' 拆开逐段处理
+                    string[] segments = line.Split(';');
+                    foreach (string rawSeg in segments)
+                    {
+                        string seg = rawSeg.Trim();
+                        if (seg.Length == 0) continue;
+
+                        Match m = Regex.Match(seg, @"^\s*step\s*(\d+)\s*:", RegexOptions.IgnoreCase);
+                        if (!m.Success) continue;
+
+                        int stepNum;
+                        if (!int.TryParse(m.Groups[1].Value, out stepNum)) continue;
+
+                        string status = seg;
+                        int lastComma = seg.LastIndexOf(',');
+                        if (lastComma >= 0 && lastComma < seg.Length - 1)
+                            status = seg.Substring(lastComma + 1).Trim();
+
+                        bool isFinal = status.IndexOf("PASS", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || status.IndexOf("FAIL", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        // Ver1.69 会连续回传 step N:...,Testing; 实时值，不能把它当最终结论
+                        if (!isFinal) continue;
+
+                        if (!finalByStep.ContainsKey(stepNum))
+                        {
+                            finalByStep[stepNum] = status;
+                            // 结果字符串按用户要求不用逗号，改成空格分隔
+                            sb.Append(seg.Replace(',', ' '));
+                            sb.Append(";");
+                            mylib.utility_func.callbackdebuginfo($"[th9130] final step {stepNum}: {status}");
+                        }
+
+                        // AFTERFAIL=2 时一 FAIL 就停，后续步骤不会有终态，立刻返回
+                        if (status.IndexOf("FAIL", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            failed = true;
+                            break;
+                        }
+                    }
+
+                    if (failed) break;
+                    if (expectedSteps > 0 && finalByStep.Count >= expectedSteps)
+                        break;
+                }
+
+                string result = sb.ToString();
+                mylib.utility_func.callbackdebuginfo(
+                    $"[th9130] GetResult end: finals={finalByStep.Count}, elapsed={(int)(DateTime.Now - started).TotalMilliseconds}ms");
                 mylib.utility_func.callbackdebuginfo($"[th9130] result: {result}");
                 return result;
             }
@@ -270,60 +672,73 @@ namespace testapp
                 mylib.utility_func.callbackdebuginfo($"[th9130] GetResult error: {ex.Message}");
                 return "comm err";
             }
+            finally
+            {
+                this.ReadTimeout = oldTimeout;
+                if (!string.IsNullOrEmpty(_savedTrigMode))
+                {
+                    try { SendCmd($"SYST:MEA:TRGMODE {_savedTrigMode}"); }
+                    catch { }
+                    _savedTrigMode = "";
+                }
+            }
         }
 
         /// <summary>
-        /// 解析测试结果，返回每步的 PASS/FAIL 状态
+        /// 解析结果，返回每步的 PASS/FAIL 状态
         /// </summary>
-        /// <param name="result">FETCh? 返回的原始字符串</param>
-        /// <returns>字典：key=步骤号，value=PASS/FAIL</returns>
         public Dictionary<int, string> ParseResult(string result)
         {
             var dict = new Dictionary<int, string>();
             if (string.IsNullOrEmpty(result) || result == "comm err")
                 return dict;
 
-            // 按分号分割各步骤
             string[] steps = result.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string step in steps)
             {
                 string s = step.Trim();
-                // 格式: "STEP 1:OSC,1.000e-8,PASS"
                 int colonIdx = s.IndexOf(':');
                 if (colonIdx <= 0) continue;
 
                 string stepPart = s.Substring(0, colonIdx).Trim();
                 string rest = s.Substring(colonIdx + 1).Trim();
 
-                // 提取步骤号
-                if (stepPart.StartsWith("STEP", StringComparison.OrdinalIgnoreCase))
-                {
-                    string numStr = stepPart.Substring(4).Trim();
-                    int stepNum;
-                    if (int.TryParse(numStr, out stepNum))
-                    {
-                        // 找最后一个逗号后的 PASS/FAIL
-                        int lastComma = rest.LastIndexOf(',');
-                        if (lastComma >= 0 && lastComma < rest.Length - 1)
-                        {
-                            string status = rest.Substring(lastComma + 1).Trim().ToUpper();
-                            dict[stepNum] = status;
-                        }
-                    }
-                }
-            }
+                if (!stepPart.StartsWith("STEP", StringComparison.OrdinalIgnoreCase)) continue;
+                string numStr = stepPart.Substring(4).Trim();
+                int stepNum;
+                if (!int.TryParse(numStr, out stepNum)) continue;
 
+                string status = "";
+
+                // 优先兼容旧的逗号格式：step 1:OSC,3.430e-11,Openline fail;
+                int lastComma = rest.LastIndexOf(',');
+                if (lastComma >= 0 && lastComma < rest.Length - 1)
+                {
+                    status = rest.Substring(lastComma + 1).Trim().ToUpper();
+                }
+                else
+                {
+                    // 新格式已去掉逗号：step 1:OSC 3.430e-11 Openline fail;
+                    // 用末尾的 PASS/FAIL 关键词识别状态
+                    Match sm = Regex.Match(
+                        rest,
+                        @"(PASS|OPENLINE\s+FAIL|SHORT\s+FAIL|GB\s+R\s+HIGH\s+FAIL|HIGH\s+FAIL|LOW\s+FAIL|FAIL)\s*$",
+                        RegexOptions.IgnoreCase);
+                    if (sm.Success)
+                        status = sm.Value.Trim().ToUpper();
+                }
+
+                if (status.Length > 0)
+                    dict[stepNum] = status;
+            }
             return dict;
         }
 
-        /// <summary>
-        /// 查询仪器型号和版本
-        /// </summary>
         public string GetIDN()
         {
             try
             {
-                return Query("*IDN?");
+                return Query("*IDN?", 2000);
             }
             catch
             {
