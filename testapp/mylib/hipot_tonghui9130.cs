@@ -35,9 +35,6 @@ namespace testapp
         // 仪器 SCPI 解析需要时间，命令间隔过短会导致响应错位
         private const int CmdGapMs = 250;
 
-        // FUNC:START 需要总线触发模式(2)，测试结束后恢复原模式
-        private string _savedTrigMode = "";
-
         private string Query(string cmd)
         {
             this.DiscardInBuffer();
@@ -94,7 +91,7 @@ namespace testapp
 
         /// <summary>
         /// 0=失败后继续，1=失败后重测，2=失败立即停止。
-        /// 启动时设置一次，测试前再确认一次，避免被 .sta 加载覆盖。
+        /// 只在启动时设置一次（FinishStartup），测试过程不再触碰。
         /// </summary>
         private bool SetAfterFailStop()
         {
@@ -115,28 +112,8 @@ namespace testapp
         }
 
         /// <summary>
-        /// 测试前只回读 AFTERFAIL，不重复设置。
-        /// </summary>
-        private bool VerifyAfterFailStop()
-        {
-            try
-            {
-                string value = Query("SYST:MEA:AFTERFAIL?", 1000);
-                bool ok = value.Trim() == "2";
-                mylib.utility_func.callbackdebuginfo(
-                    $"[th9130] afterfail={value} (2=stop on fail) verify={ok}");
-                return ok;
-            }
-            catch (Exception ex)
-            {
-                mylib.utility_func.callbackdebuginfo($"[th9130] verify AFTERFAIL error: {ex.Message}");
-                return false;
-            }
-        }
-
-        /// <summary>
         /// 0=手动，1=外部，2=总线。FUNC:START 必须在总线模式下才有效。
-        /// 只在启动时设置一次，测试前只回读校验。
+        /// 只在启动时设置一次（FinishStartup），测试过程不再触碰。
         /// </summary>
         private bool SetBusTrigger()
         {
@@ -182,6 +159,70 @@ namespace testapp
         }
 
         /// <summary>
+        /// 0=普通，1=重复，2=循环，3=单步，4=击穿。
+        /// 软件固定为单步模式（3）：FUNC:START &lt;n&gt; 只测指定步骤。
+        /// 必须在 .sta 加载之后设置，避免被文件中保存的旧模式覆盖。
+        /// </summary>
+        private bool SetSingleStepMode()
+        {
+            try
+            {
+                SendCmd("SYST:MEA:MEAMODE 3");
+                string value = Query("SYST:MEA:MEAMODE?", 1000);
+                bool ok = value.Trim() == "3";
+                mylib.utility_func.callbackdebuginfo($"[th9130] meamode={value} (3=single step) set={ok}");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                mylib.utility_func.callbackdebuginfo($"[th9130] set MEAMODE error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 启动收尾：只在软件启动时调用一次。
+        /// 依次完成 FETCh:AUTO ON → AFTERFAIL 2 → TRGMODE 2 → MEAMODE 3 → *STOP 清锁存 → DISP:PAGE TEST。
+        /// 显示页面切换放最后：触发信号只在 TEST 页面有效。
+        /// 之后各测试函数只做 FUNC:START 和结果收集，不再做任何设置或回读校验。
+        /// </summary>
+        public bool FinishStartup()
+        {
+            try
+            {
+                // 打开测量结果自动回传，测试启动后逐步骤返回
+                SendCmd("FETCh:AUTO ON");
+                Thread.Sleep(50);
+
+                // 失败即停、总线触发、单步模式：启动时设置一次
+                if (!SetAfterFailStop()) return false;
+                if (!SetBusTrigger()) return false;
+                if (!SetSingleStepMode()) return false;
+
+                // AFTERFAIL=2 时上次 FAIL 会锁存；启动时清一次锁存。
+                this.DiscardInBuffer();
+                this.WriteLine("*STOP");
+                Thread.Sleep(CmdGapMs);
+                mylib.utility_func.callbackdebuginfo("[th9130] *STOP at startup");
+
+                // 最后切到测量页面并确认，触发信号只在此页面有效
+                if (!EnsureTestPage())
+                {
+                    mylib.utility_func.callbackdebuginfo("[th9130] cannot switch to TEST page at startup");
+                    return false;
+                }
+
+                mylib.utility_func.callbackdebuginfo("[th9130] finish startup OK, page=TEST, meamode=3");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                mylib.utility_func.callbackdebuginfo($"[th9130] finish startup error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 尝试加载仪器内部已保存的 .sta 配置。
         /// 返回 true 表示文档存在且加载成功；ERROR/超时/步骤数不符均返回 false，
         /// 调用方再走逐条配置 + MMEM:SAVE 流程。
@@ -204,14 +245,7 @@ namespace testapp
                     return false;
                 }
 
-                // LOAD 成功后重新打开自动回传，否则 FUNC:START 后不会逐步骤返回结果
-                SendCmd("FETCh:AUTO ON");
-                Thread.Sleep(50);
-
-                // 初始状态就设为失败即停、总线触发，避免 .sta 里保存的是旧设置
-                SetAfterFailStop();
-                SetBusTrigger();
-
+                // .sta 只保存步骤数据；系统设置统一由 FinishStartup() 在启动时处理
                 if (expectedSteps > 0)
                 {
                     int count = GetStepCount();
@@ -360,15 +394,7 @@ namespace testapp
                     return false;
                 }
 
-                // 2. 打开测量结果自动回传，测试启动后逐步骤返回
-                SendCmd("FETCh:AUTO ON");
-                Thread.Sleep(50);
-
-                // 初始状态设为失败即停、总线触发
-                SetAfterFailStop();
-                SetBusTrigger();
-
-                // 3. 逐步设置 PRJ 与各参数
+                // 2. 逐步设置 PRJ 与各参数；系统设置统一由 FinishStartup() 在启动时处理
                 foreach (var kv in sortedSteps)
                 {
                     int stepNum = kv.Key;
@@ -382,12 +408,12 @@ namespace testapp
                     mylib.utility_func.callbackdebuginfo($"[th9130] step {stepNum} set: {kv.Value}");
                 }
 
-                // 4. 回读校验：默认关闭（30+ 次查询约 7.5s，拖慢启动）；
+                // 3. 回读校验：默认关闭（30+ 次查询约 7.5s，拖慢启动）；
                 //    仅在显式要求时执行，只记录差异不影响配置结果
                 if (verify)
                     VerifyConfig(sortedSteps);
 
-                // 5. 可选保存到仪器内部
+                // 4. 可选保存到仪器内部
                 if (!string.IsNullOrEmpty(saveFileName))
                 {
                     try
@@ -467,50 +493,29 @@ namespace testapp
         }
 
         /// <summary>
-        /// 启动全部步骤测试。结果由 FETCh:AUTO ON 自动逐步骤回传。
+        /// 启动全部步骤测试：只做触发动作，不做任何设置或回读校验。
+        /// 触发模式、失败后动作、显示页面已在启动时 FinishStartup() 设好。
+        /// *STOP 是触发前的状态复位（不是配置检查）：上次测试结束后仪器停在结果态，
+        /// FAIL 还会锁存，不复位则 FUNC:START 被忽略、FETCh? 只读到上次结果。
+        /// 每个产品测一次但一个进程会连续测多个，所以每次触发前都要复位。
         /// </summary>
         public int StartTest()
         {
             try
             {
-                // 触发模式在启动时已设一次；这里只回读校验，避免每次测试重复设置
-                string nowMode = Query("SYST:MEA:TRGMODE?", 1000);
-                _savedTrigMode = nowMode;
-                mylib.utility_func.callbackdebuginfo($"[th9130] trigmode={nowMode} (verify only)");
-                if (nowMode.Trim() != "2")
-                {
-                    mylib.utility_func.callbackdebuginfo("[th9130] trigmode is not BUS - abort");
-                    return -1;
-                }
-
-                // 失败后动作在启动时已设一次；这里只回读校验
-                if (!VerifyAfterFailStop())
-                {
-                    mylib.utility_func.callbackdebuginfo("[th9130] afterfail is not 2 - abort");
-                    return -1;
-                }
-
-                // 必须放在所有系统设置之后：.sta 加载后页面可能是 SETUP，且切页偶发不生效，需重试校验
-                if (!EnsureTestPage())
-                {
-                    mylib.utility_func.callbackdebuginfo("[th9130] cannot switch to TEST page");
-                    return -1;
-                }
-
-                // AFTERFAIL=2 时，上一次 FAIL 会锁存，必须先 *STOP 复位，否则 START 被忽略
+                // 复位到可触发的准备态，清掉上次 FAIL 锁存和残留结果
                 this.DiscardInBuffer();
                 this.WriteLine("*STOP");
-                Thread.Sleep(300);
-                mylib.utility_func.callbackdebuginfo("[th9130] *STOP sent before START");
+                Thread.Sleep(CmdGapMs);
+                this.DiscardInBuffer();
 
                 // 实机 Ver1.69：从非测试态恢复后，第一次 START 只进入测试准备态，
                 // 第二次 START 才真正触发；测试进行中仪器会忽略重复触发，所以连发是安全的。
-                this.DiscardInBuffer();
                 this.WriteLine("FUNC:START");
                 Thread.Sleep(300);
                 this.DiscardInBuffer();
                 this.WriteLine("FUNC:START");
-                mylib.utility_func.callbackdebuginfo("[th9130] FUNC:START sent x2");
+                mylib.utility_func.callbackdebuginfo("[th9130] *STOP + FUNC:START x2 sent");
                 return 1;
             }
             catch
@@ -520,14 +525,28 @@ namespace testapp
         }
 
         /// <summary>
-        /// 启动指定单步测试
+        /// 启动指定单步测试（单步模式 MEAMODE=3）。
+        /// 手册：FUNC:START &lt;n&gt; 在单步模式中一次即启动指定步骤。
+        /// 实机验证：连发两次会把正在推送的数据截断，且第二次 START 会把测试重置回 step 1，
+        /// 导致取不到目标步骤终态（step2 NG 的根因）。因此这里只发一次，START 之后绝不清缓冲。
+        /// 只做触发，不做任何回读校验。
         /// </summary>
         public int StartStep(int stepNum)
         {
             try
             {
+                if (stepNum < 1) return -1;
+
+                // 复位到可触发的准备态，清掉上次 FAIL 锁存和残留结果。
+                // 两次 DiscardInBuffer 都在 START 之前；START 发出后不再碰缓冲区。
                 this.DiscardInBuffer();
+                this.WriteLine("*STOP");
+                Thread.Sleep(CmdGapMs);
+                this.DiscardInBuffer();
+
+                // 单步模式：一次 FUNC:START <n> 即触发指定步骤
                 this.WriteLine($"FUNC:START {stepNum}");
+                mylib.utility_func.callbackdebuginfo($"[th9130] *STOP + FUNC:START {stepNum} sent (single)");
                 return 1;
             }
             catch
@@ -552,16 +571,17 @@ namespace testapp
 
         /// <summary>
         /// 读取测试结果：逐行接收，直到收满 expectedSteps 步或读超时。
-        /// 返回格式："STEP 1:OSC,...; STEP 2:IR,...; ..."
+        /// onlyStep &gt; 0 时只接受该步骤号的终态（单步模式用），忽略 FETCh? 回带的其它步骤锁存结果。
+        /// 返回格式："STEP 1:OSC ...; STEP 2:IR ...; ..."
         /// </summary>
-        public string GetResult(int expectedSteps = 0)
+        public string GetResult(int expectedSteps = 0, int onlyStep = 0)
         {
             int oldTimeout = this.ReadTimeout;
-            int waitTimeout = Math.Min(oldTimeout, 45000);
+            int waitTimeout = Math.Min(oldTimeout, 10000);
             DateTime started = DateTime.Now;
 
             mylib.utility_func.callbackdebuginfo(
-                $"[th9130] GetResult begin: expected={expectedSteps}, timeout={waitTimeout}ms");
+                $"[th9130] GetResult begin: expected={expectedSteps}, onlyStep={onlyStep}, timeout={waitTimeout}ms");
 
             try
             {
@@ -574,7 +594,7 @@ namespace testapp
 
                 while (DateTime.Now < deadline)
                 {
-                    // 始终短超时：实时数据停止后 2 秒就补发 FETCh? 取终态，避免空等 45 秒
+                    // 始终短超时：实时数据停止后 2 秒就补发 FETCh? 取终态，整体最多等 10 秒
                     this.ReadTimeout = 1000;
 
                     string line;
@@ -628,6 +648,9 @@ namespace testapp
                         int stepNum;
                         if (!int.TryParse(m.Groups[1].Value, out stepNum)) continue;
 
+                        // 单步模式：只接受目标步骤的终态，忽略 FETCh? 回带的其它步骤锁存结果
+                        if (onlyStep > 0 && stepNum != onlyStep) continue;
+
                         string status = seg;
                         int lastComma = seg.LastIndexOf(',');
                         if (lastComma >= 0 && lastComma < seg.Length - 1)
@@ -675,12 +698,6 @@ namespace testapp
             finally
             {
                 this.ReadTimeout = oldTimeout;
-                if (!string.IsNullOrEmpty(_savedTrigMode))
-                {
-                    try { SendCmd($"SYST:MEA:TRGMODE {_savedTrigMode}"); }
-                    catch { }
-                    _savedTrigMode = "";
-                }
             }
         }
 
