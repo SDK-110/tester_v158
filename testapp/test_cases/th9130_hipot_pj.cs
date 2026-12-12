@@ -33,6 +33,20 @@ namespace testapp.test_cases
         // 只在启动 / reload_config 时设置，测试过程不发配置命令、不加软件等待。
         private const string StepHoldCommand = "SYST:MEA:STEPHOLD 3.0";
 
+        // OSC 结果判定原则（用户现场确认）：仪器读回的测量终态就是质量事实，如实上报，不重试、不掩盖。
+        // 现场：OSC 测试时 DANGER 灯闪烁(确实输出高压)，1.3mm 间距偶发击穿放电，伴随"啪"的放电声，
+        // 读数表现为 0.000e+00 Short fail 或电容偏大 Shortline fail。
+        // 因此一旦拿到仪器读回的有效终态(PASS/FAIL)，立即如实返回，绝不再 STOP+重试把它覆盖成 PASS。
+        // 只有"完全没拿到任何测量终态"时(测试未启动 No test / 通信异常 / 页面时序 / 空结果)，
+        // 才做有限次重试以恢复一次有效测量；这类异常不是仪器的质量结论。
+        // 可在 setup.ini [TH_9130_HIPOT] 段配置(仅控制上述非测量异常的重试)：
+        //   osc_dischargeprotect = 1    (1=允许非测量异常重试, 0=关闭)
+        //   osc_discharge_wait_ms = 4000 (每次重试前的等待毫秒)
+        //   osc_discharge_retry_max = 3  (最多重试次数)
+        private bool _oscDischargeProtect = true;
+        private int _oscDischargeWaitMs = 4000;
+        private int _oscDischargeRetryMax = 3;
+
         /// <summary>
         /// 构造函数：根据运行目录 setup.ini 的 [setport] 打开串口并计算配置指纹，
         /// 随即返回；耗时的仪器配置（.sta 加载/逐条配置 + FinishStartup）放到内部后台线程，
@@ -54,6 +68,20 @@ namespace testapp.test_cases
                 _configHash = ConfigHash(stepDict);
                 _configFile = "TH9130_PROJ_" + _configHash;
                 _expectedSteps = stepDict.Count;
+
+                // OSC 放电防护参数（可选配置，缺省值见字段定义）
+                if (ini.Sections.ContainsSection("TH_9130_HIPOT"))
+                {
+                    var sec = ini["TH_9130_HIPOT"];
+                    int prot;
+                    if (int.TryParse(sec["osc_dischargeprot"], out prot)) _oscDischargeProtect = prot != 0;
+                    int waitMs;
+                    if (int.TryParse(sec["osc_discharge_wait_ms"], out waitMs) && waitMs >= 0) _oscDischargeWaitMs = waitMs;
+                    int retryMax;
+                    if (int.TryParse(sec["osc_discharge_retry_max"], out retryMax) && retryMax >= 0) _oscDischargeRetryMax = retryMax;
+                }
+                utility_func.callbackdebuginfo(
+                    $"[th9130_hipot_pj] measured verdict=authoritative(no retry on real FAIL), non-measure retry protect={_oscDischargeProtect}, wait={_oscDischargeWaitMs}ms, retryMax={_oscDischargeRetryMax}");
 
                 // 捕获到局部变量供后台线程使用，避免闭包读 this 的字段被后续 reload 改动
                 string configFile = _configFile;
@@ -352,32 +380,111 @@ namespace testapp.test_cases
 
                 utility_func.callbackdebuginfo($"[th9130] start_step: STEP {stepNum}");
 
-                int started = _th9130.StartStep(stepNum);
-                if (started != 1)
+                // 单次尝试：触发 + 取该步终态 + 解析。
+                // 用局部变量传递详细结果（out 参数 c 不能在 lambda 中赋值）。
+                // lastIsMeasured：本次是否拿到"仪器读回的有效测量终态(PASS/FAIL)"。
+                //   true  -> 这是质量结论，必须如实上报，不重试、不掩盖；
+                //   false -> 只是非测量异常(测试未启动/通信/页面/空结果)，可有限重试恢复一次测量。
+                string lastDetail = "";
+                bool lastIsMeasured = false;
+                Func<string> once = () =>
                 {
-                    c = "start_command_error";
-                    return "fail";
+                    lastIsMeasured = false;
+                    int started = _th9130.StartStep(stepNum);
+                    if (started != 1) { lastDetail = "start_command_error"; return "fail"; }
+
+                    // onlyStep 限定只接受该步终态，忽略 FETCh? 回带的其它步骤锁存结果
+                    string result = _th9130.GetResult(1, stepNum);
+                    utility_func.callbackdebuginfo($"[th9130] start_step: result len={(result == null ? 0 : result.Length)}");
+
+                    if (result == "trigmode_error") { lastDetail = "trigmode_error"; return "fail"; }
+                    if (result == "comm err") { lastDetail = "comm_error"; return "fail"; }
+
+                    lastDetail = result.Replace("\n", " ").Replace("\r", " ");
+
+                    var stepResults = _th9130.ParseResult(result);
+                    if (!stepResults.ContainsKey(stepNum))
+                    {
+                        utility_func.callbackdebuginfo($"[th9130] start_step: no measurement verdict for step {stepNum}");
+                        return "fail";
+                    }
+
+                    string st = stepResults[stepNum];
+                    lastIsMeasured = true;   // 仪器确实回传了该步终态
+                    utility_func.callbackdebuginfo($"[th9130] start_step: step {stepNum} = {st}");
+                    return st == "PASS" ? "pass" : "fail";
+                };
+
+                string verdict = once();
+                c = lastDetail;
+
+                // ★ 核心：仪器读回的有效终态就是质量事实，如实上报，绝不重试掩盖。
+                // 典型：step 1:OSC 0.000e+00 Short fail —— 现场确认伴随真实高压放电，必须判 FAIL。
+                if (lastIsMeasured)
+                {
+                    utility_func.callbackdebuginfo(
+                        $"[th9130] measured verdict is authoritative, report as-is (no retry): "
+                        + $"step {stepNum} = {verdict.ToUpper()}, detail={lastDetail}");
+                    return verdict;
                 }
 
-                // onlyStep 限定只接受该步终态，忽略 FETCh? 回带的其它步骤锁存结果
-                string result = _th9130.GetResult(1, stepNum);
-                utility_func.callbackdebuginfo($"[th9130] start_step: result len={(result == null ? 0 : result.Length)}");
+                if (verdict == "pass") return "pass";   // 正常不会到此(pass 必带 lastIsMeasured)
 
-                if (result == "trigmode_error") { c = "trigmode_error"; return "fail"; }
-                if (result == "comm err") { c = "comm_error"; return "fail"; }
+                // 到这里说明"完全没有拿到任何测量终态"，属于非测量类异常：
+                //  *STOP 后显示页面被切到 SYST，FUNC:START 在 SYST 页被忽略 -> 全程 "No test"/空结果；
+                //  或 StartStep 页面确认失败(-1)、通信异常。
+                // 底层 StartStep 已在触发前强制回 TEST 页，这里作为第二道防线做有限次重试，
+                // 目的是恢复"一次有效测量"；一旦拿到终态(PASS 或 FAIL)立即如实返回，不再覆盖。
+                bool nonMeasLike = false;
+                string detail = lastDetail ?? "";
+                if (detail.IndexOf("No test", StringComparison.OrdinalIgnoreCase) >= 0
+                    || detail.IndexOf("start_command_error", StringComparison.OrdinalIgnoreCase) >= 0
+                    || detail.Length == 0)
+                    nonMeasLike = true;
 
-                c = result.Replace("\n", " ").Replace("\r", " ");
+                bool isOscStep = (stepNum == 1);
+                if (!_oscDischargeProtect || !isOscStep || !nonMeasLike)
+                    return verdict;
 
-                var stepResults = _th9130.ParseResult(result);
-                if (!stepResults.ContainsKey(stepNum))
+                utility_func.callbackdebuginfo(
+                    $"[th9130] no measurement verdict on step {stepNum} (non-measure anomaly), "
+                    + $"retry to obtain one valid measurement (wait={_oscDischargeWaitMs}ms, retryMax={_oscDischargeRetryMax})");
+
+                for (int attempt = 1; attempt <= _oscDischargeRetryMax; attempt++)
                 {
-                    utility_func.callbackdebuginfo($"[th9130] start_step: no result for step {stepNum}");
-                    return "fail";
+                    try
+                    {
+                        _th9130.StopTest();
+                        utility_func.callbackdebuginfo(
+                            $"[th9130] recovery {attempt}/{_oscDischargeRetryMax}: "
+                            + $"STOP sent, waiting {_oscDischargeWaitMs}ms");
+                    }
+                    catch (Exception ex)
+                    {
+                        utility_func.callbackdebuginfo($"[th9130] STOP on recovery error: {ex.Message}");
+                    }
+                    if (_oscDischargeWaitMs > 0) Thread.Sleep(_oscDischargeWaitMs);
+
+                    verdict = once();
+                    c = lastDetail;
+
+                    // 一旦拿到仪器读回的终态(无论 PASS/FAIL)，立即如实上报，不再重试、不再覆盖
+                    if (lastIsMeasured)
+                    {
+                        utility_func.callbackdebuginfo(
+                            $"[th9130] obtained a measured verdict after {attempt} retry(ies): "
+                            + $"step {stepNum} = {verdict.ToUpper()}, detail={lastDetail}");
+                        return verdict;
+                    }
+                    utility_func.callbackdebuginfo(
+                        $"[th9130] retry {attempt}/{_oscDischargeRetryMax} still no measurement: {lastDetail}");
                 }
 
-                string status = stepResults[stepNum];
-                utility_func.callbackdebuginfo($"[th9130] start_step: step {stepNum} = {status}");
-                return status == "PASS" ? "pass" : "fail";
+                // 重试耗尽仍无任何测量终态：如实判 FAIL(通信/时序故障，不是把放电掩盖成 PASS)
+                c = lastDetail;
+                utility_func.callbackdebuginfo(
+                    $"[th9130] no measurement verdict after {_oscDischargeRetryMax} retries, FAIL: {lastDetail}");
+                return "fail";
             }
             catch (Exception ex)
             {

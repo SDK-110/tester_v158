@@ -544,9 +544,19 @@ namespace testapp
                 Thread.Sleep(CmdGapMs);
                 this.DiscardInBuffer();
 
+                // 【关键修复】*STOP 会把显示页面从 TEST 切到 SYST，而 FUNC:START 触发
+                // 只在 TEST 页面有效。实机验证(2026-12-11)：SYST 页下发 FUNC:START
+                // 必得 "step 1:OSC,0.000e+00,No test"（3/3），TEST 页则正常启动(3/3)。
+                // 偶发故障即 *STOP 后页面尚未回到 TEST 就触发所致。故触发前强制回 TEST 并回读确认。
+                if (!this.EnsureTestPage())
+                {
+                    mylib.utility_func.callbackdebuginfo($"[th9130] start_step: cannot ensure TEST page before FUNC:START {stepNum}");
+                    return -1;
+                }
+
                 // 单步模式：一次 FUNC:START <n> 即触发指定步骤
                 this.WriteLine($"FUNC:START {stepNum}");
-                mylib.utility_func.callbackdebuginfo($"[th9130] *STOP + FUNC:START {stepNum} sent (single)");
+                mylib.utility_func.callbackdebuginfo($"[th9130] *STOP + TEST-page-confirmed + FUNC:START {stepNum} sent (single)");
                 return 1;
             }
             catch
