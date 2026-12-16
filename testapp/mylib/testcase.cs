@@ -2434,6 +2434,13 @@ namespace testapp
                 }
             }
 
+            // EVO EOL 测试函数注册：FEST_EVO_test 依赖 FestoolCom，须在其成功实例化后注册到 tc.funcs。
+            // 放在端口初始化之后而非 455 行注册区，是因为 festoolcom 到此处才被创建。
+            if (festoolcom != null)
+            {
+                new FEST_EVO_test(festoolcom).Register(this);
+            }
+
 
             if (setup_ini_data["setport"]["comline_x100_host"] != null)
             {

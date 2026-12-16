@@ -69,6 +69,7 @@
     <PackageReference Include="Costura.Fody" Version="6.2.0">
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
+    <PackageReference Include="Festool.Sdk.ApplicationLayer.FmpProtobuf" Version="2.0.2" />
     <PackageReference Include="ReaLTaiizor" Version="3.8.2.1" />
     <PackageReference Include="DockPanelSuite" Version="3.1.0" />
     <PackageReference Include="DockPanelSuite.ThemeVS2015" Version="3.1.0" />
@@ -146,7 +147,6 @@
     <PackageReference Include="ZipStorer" Version="3.8.0" />
 
     <!-- Festool SDK -->
-    <PackageReference Include="Festool.Sdk.ApplicationLayer.FmpProtobuf" Version="2.0.2" />
     <PackageReference Include="Festool.Sdk.LinkLayer.Fmp" Version="2.0.0" />
     <PackageReference Include="Festool.Sdk.PhysicalLayer.Rs232" Version="2.0.1" />
     <PackageReference Include="Festool.Sdk.Shared" Version="2.0.1" />
@@ -379,8 +379,7 @@
   -->
   <Target Name="SkipFtd2xxContentCopy" BeforeTargets="CopyFiles">
     <ItemGroup>
-      <Files Remove="@(Files)"
-             Condition="'%(Filename)%(Extension)' == 'FTD2XX_NET.dll' Or '%(Filename)%(Extension)' == 'FTD2XX_NET.XML'" />
+      <Files Remove="@(Files)" Condition="'%(Filename)%(Extension)' == 'FTD2XX_NET.dll' Or '%(Filename)%(Extension)' == 'FTD2XX_NET.XML'" />
     </ItemGroup>
   </Target>
 
@@ -395,14 +394,7 @@
   -->
   <Target Name="EmbedRuntimeManagedAssemblies" AfterTargets="ResolveReferences">
     <ItemGroup>
-      <RuntimeManagedEmbed Include="@(RuntimeCopyLocalItems)"
-          Condition="'%(Filename)%(Extension)' == 'System.IO.Ports.dll'
-                  Or '%(Filename)%(Extension)' == 'System.Management.dll'
-                  Or '%(Filename)%(Extension)' == 'System.Data.OleDb.dll'
-                  Or '%(Filename)%(Extension)' == 'System.Diagnostics.EventLog.dll'
-                  Or '%(Filename)%(Extension)' == 'System.Runtime.Caching.dll'
-                  Or '%(Filename)%(Extension)' == 'Microsoft.Data.SqlClient.dll'
-                  Or '%(Filename)%(Extension)' == 'System.Data.SqlClient.dll'" />
+      <RuntimeManagedEmbed Include="@(RuntimeCopyLocalItems)" Condition="'%(Filename)%(Extension)' == 'System.IO.Ports.dll'&#xD;&#xA;                  Or '%(Filename)%(Extension)' == 'System.Management.dll'&#xD;&#xA;                  Or '%(Filename)%(Extension)' == 'System.Data.OleDb.dll'&#xD;&#xA;                  Or '%(Filename)%(Extension)' == 'System.Diagnostics.EventLog.dll'&#xD;&#xA;                  Or '%(Filename)%(Extension)' == 'System.Runtime.Caching.dll'&#xD;&#xA;                  Or '%(Filename)%(Extension)' == 'Microsoft.Data.SqlClient.dll'&#xD;&#xA;                  Or '%(Filename)%(Extension)' == 'System.Data.SqlClient.dll'" />
       <EmbeddedResource Include="@(RuntimeManagedEmbed)">
         <LogicalName>costura.$([System.String]::Copy('%(Filename)').ToLowerInvariant()).dll</LogicalName>
       </EmbeddedResource>
